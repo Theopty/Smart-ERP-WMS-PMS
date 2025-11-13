@@ -1,0 +1,485 @@
+// Prisma Schema for Smart ERP/WMS/PMS
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================================
+// CORE SYSTEM TABLES
+// ============================================================================
+
+model Tenant {
+  id        String   @id @default(uuid())
+  name      String
+  slug      String   @unique
+  domain    String?  @unique
+  logo      String?
+  settings  Json     @default("{}")
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  users              User[]
+  subscriptions      Subscription[]
+  moduleActivations  ModuleActivation[]
+  pageConfigurations PageConfiguration[]
+  formConfigurations FormConfiguration[]
+  auditLogs          AuditLog[]
+
+  @@map("tenants")
+}
+
+model User {
+  id            String    @id @default(uuid())
+  email         String    @unique
+  password      String
+  firstName     String
+  lastName      String
+  phone         String?
+  avatar        String?
+  isActive      Boolean   @default(true)
+  emailVerified Boolean   @default(false)
+  lastLoginAt   DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  // Multi-tenancy
+  tenantId String
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  // Relations
+  roles        UserRole[]
+  sessions     Session[]
+  auditLogs    AuditLog[]
+  preferences  Json       @default("{}")
+
+  @@index([tenantId])
+  @@index([email])
+  @@map("users")
+}
+
+model Role {
+  id          String   @id @default(uuid())
+  name        String
+  slug        String   @unique
+  description String?
+  permissions Json     @default("[]") // Array of permission strings
+  isSystem    Boolean  @default(false) // System roles can't be deleted
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  // Relations
+  users UserRole[]
+
+  @@map("roles")
+}
+
+model UserRole {
+  userId String
+  roleId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role   Role   @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  @@id([userId, roleId])
+  @@map("user_roles")
+}
+
+model Session {
+  id           String   @id @default(uuid())
+  userId       String
+  token        String   @unique
+  refreshToken String?  @unique
+  expiresAt    DateTime
+  ipAddress    String?
+  userAgent    String?
+  createdAt    DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([token])
+  @@map("sessions")
+}
+
+// ============================================================================
+// MODULE SYSTEM
+// ============================================================================
+
+model Module {
+  id          String   @id @default(uuid())
+  name        String
+  slug        String   @unique
+  category    String
+  description String?
+  icon        String?
+  basePrice   Decimal  @db.Decimal(10, 2) // Monthly price
+  addOnPrice  Decimal  @db.Decimal(10, 2) // Price per add-on
+  features    Json     @default("[]") // Array of available features
+  dependencies Json    @default("[]") // Array of required module slugs
+  isActive    Boolean  @default(true)
+  sortOrder   Int      @default(0)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  // Relations
+  activations ModuleActivation[]
+  pages       PageDefinition[]
+
+  @@map("modules")
+}
+
+model ModuleActivation {
+  id              String   @id @default(uuid())
+  tenantId        String
+  moduleId        String
+  isActive        Boolean  @default(true)
+  activatedAt     DateTime @default(now())
+  deactivatedAt   DateTime?
+  activeFeatures  Json     @default("[]") // Array of enabled feature IDs
+  configuration   Json     @default("{}") // Module-specific config
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  module Module @relation(fields: [moduleId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, moduleId])
+  @@index([tenantId])
+  @@index([moduleId])
+  @@map("module_activations")
+}
+
+// ============================================================================
+// SUBSCRIPTION & BILLING
+// ============================================================================
+
+model Subscription {
+  id                String              @id @default(uuid())
+  tenantId          String
+  plan              String              // basic, standard, premium, enterprise
+  status            SubscriptionStatus  @default(TRIAL)
+  billingCycle      BillingCycle        @default(MONTHLY)
+  currentPeriodStart DateTime
+  currentPeriodEnd   DateTime
+  trialEndsAt       DateTime?
+  canceledAt        DateTime?
+  totalPrice        Decimal             @db.Decimal(10, 2)
+  currency          String              @default("USD")
+  stripeCustomerId  String?             @unique
+  stripeSubscriptionId String?          @unique
+  createdAt         DateTime            @default(now())
+  updatedAt         DateTime            @updatedAt
+
+  tenant  Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  invoices Invoice[]
+
+  @@index([tenantId])
+  @@map("subscriptions")
+}
+
+enum SubscriptionStatus {
+  TRIAL
+  ACTIVE
+  PAST_DUE
+  CANCELED
+  EXPIRED
+}
+
+enum BillingCycle {
+  MONTHLY
+  ANNUAL
+}
+
+model Invoice {
+  id             String        @id @default(uuid())
+  subscriptionId String
+  invoiceNumber  String        @unique
+  amount         Decimal       @db.Decimal(10, 2)
+  tax            Decimal       @db.Decimal(10, 2) @default(0)
+  total          Decimal       @db.Decimal(10, 2)
+  status         InvoiceStatus @default(DRAFT)
+  dueDate        DateTime
+  paidAt         DateTime?
+  stripeInvoiceId String?      @unique
+  pdfUrl         String?
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  subscription Subscription @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
+
+  @@index([subscriptionId])
+  @@map("invoices")
+}
+
+enum InvoiceStatus {
+  DRAFT
+  OPEN
+  PAID
+  VOID
+  UNCOLLECTIBLE
+}
+
+// ============================================================================
+// DYNAMIC PAGE & FORM BUILDER
+// ============================================================================
+
+model PageDefinition {
+  id          String   @id @default(uuid())
+  moduleId    String
+  name        String
+  slug        String
+  description String?
+  defaultLayout Json   @default("{}") // Default layout configuration
+  defaultFields Json   @default("[]") // Default fields
+  isSystem    Boolean  @default(false)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  module         Module              @relation(fields: [moduleId], references: [id], onDelete: Cascade)
+  configurations PageConfiguration[]
+
+  @@unique([moduleId, slug])
+  @@map("page_definitions")
+}
+
+model PageConfiguration {
+  id         String   @id @default(uuid())
+  tenantId   String
+  pageId     String
+  userId     String? // If null, applies to all users in tenant
+  layout     Json     @default("{}") // Custom layout
+  fields     Json     @default("[]") // Custom fields
+  widgets    Json     @default("[]") // Widget positions and config
+  filters    Json     @default("{}") // Saved filters
+  isDefault  Boolean  @default(false)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  tenant Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  page   PageDefinition @relation(fields: [pageId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, pageId, userId])
+  @@index([tenantId])
+  @@map("page_configurations")
+}
+
+model FormConfiguration {
+  id          String   @id @default(uuid())
+  tenantId    String
+  formName    String
+  moduleName  String
+  fields      Json     @default("[]") // Field definitions
+  validations Json     @default("{}") // Validation rules
+  layout      Json     @default("{}") // Form layout
+  workflows   Json     @default("[]") // Workflow triggers
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, moduleName, formName])
+  @@index([tenantId])
+  @@map("form_configurations")
+}
+
+// ============================================================================
+// AUDIT & COMPLIANCE
+// ============================================================================
+
+model AuditLog {
+  id          String   @id @default(uuid())
+  tenantId    String
+  userId      String?
+  action      String   // CREATE, UPDATE, DELETE, LOGIN, etc.
+  entity      String   // Table/entity name
+  entityId    String?
+  oldValues   Json?
+  newValues   Json?
+  ipAddress   String?
+  userAgent   String?
+  createdAt   DateTime @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  user   User?  @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([tenantId])
+  @@index([userId])
+  @@index([entity, entityId])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
+
+// ============================================================================
+// FINANCE & ACCOUNTING MODULE
+// ============================================================================
+
+model ChartOfAccounts {
+  id             String      @id @default(uuid())
+  tenantId       String
+  code           String
+  name           String
+  type           AccountType
+  parentId       String?
+  level          Int         @default(1)
+  isActive       Boolean     @default(true)
+  currency       String      @default("USD")
+  balance        Decimal     @db.Decimal(15, 2) @default(0)
+  description    String?
+  createdAt      DateTime    @default(now())
+  updatedAt      DateTime    @updatedAt
+
+  parent         ChartOfAccounts?  @relation("AccountHierarchy", fields: [parentId], references: [id])
+  children       ChartOfAccounts[] @relation("AccountHierarchy")
+  journalEntries JournalEntryLine[]
+
+  @@unique([tenantId, code])
+  @@index([tenantId])
+  @@map("chart_of_accounts")
+}
+
+enum AccountType {
+  ASSET
+  LIABILITY
+  EQUITY
+  REVENUE
+  EXPENSE
+}
+
+model JournalEntry {
+  id            String             @id @default(uuid())
+  tenantId      String
+  entryNumber   String
+  entryDate     DateTime
+  description   String
+  reference     String?
+  status        JournalStatus      @default(DRAFT)
+  postedBy      String?
+  postedAt      DateTime?
+  createdBy     String
+  createdAt     DateTime           @default(now())
+  updatedAt     DateTime           @updatedAt
+
+  lines         JournalEntryLine[]
+
+  @@unique([tenantId, entryNumber])
+  @@index([tenantId])
+  @@index([entryDate])
+  @@map("journal_entries")
+}
+
+enum JournalStatus {
+  DRAFT
+  POSTED
+  REVERSED
+}
+
+model JournalEntryLine {
+  id              String   @id @default(uuid())
+  journalEntryId  String
+  accountId       String
+  debit           Decimal  @db.Decimal(15, 2) @default(0)
+  credit          Decimal  @db.Decimal(15, 2) @default(0)
+  description     String?
+  costCenter      String?
+  projectId       String?
+
+  journalEntry    JournalEntry     @relation(fields: [journalEntryId], references: [id], onDelete: Cascade)
+  account         ChartOfAccounts  @relation(fields: [accountId], references: [id])
+
+  @@index([journalEntryId])
+  @@index([accountId])
+  @@map("journal_entry_lines")
+}
+
+// ============================================================================
+// INVENTORY & WMS MODULE (Basic structure)
+// ============================================================================
+
+model Warehouse {
+  id          String   @id @default(uuid())
+  tenantId    String
+  code        String
+  name        String
+  address     String?
+  city        String?
+  country     String?
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  locations   WarehouseLocation[]
+  inventory   InventoryStock[]
+
+  @@unique([tenantId, code])
+  @@index([tenantId])
+  @@map("warehouses")
+}
+
+model WarehouseLocation {
+  id          String   @id @default(uuid())
+  warehouseId String
+  code        String
+  zone        String?
+  aisle       String?
+  rack        String?
+  shelf       String?
+  bin         String?
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+
+  warehouse   Warehouse        @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
+  inventory   InventoryStock[]
+
+  @@unique([warehouseId, code])
+  @@index([warehouseId])
+  @@map("warehouse_locations")
+}
+
+model Item {
+  id             String   @id @default(uuid())
+  tenantId       String
+  sku            String
+  name           String
+  description    String?
+  category       String?
+  unitOfMeasure  String   @default("EA")
+  isActive       Boolean  @default(true)
+  isSerialized   Boolean  @default(false)
+  isBatch        Boolean  @default(false)
+  reorderPoint   Decimal? @db.Decimal(15, 4)
+  standardCost   Decimal  @db.Decimal(15, 4) @default(0)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  inventory      InventoryStock[]
+
+  @@unique([tenantId, sku])
+  @@index([tenantId])
+  @@map("items")
+}
+
+model InventoryStock {
+  id          String   @id @default(uuid())
+  tenantId    String
+  warehouseId String
+  locationId  String?
+  itemId      String
+  quantity    Decimal  @db.Decimal(15, 4) @default(0)
+  batchNumber String?
+  serialNumber String?
+  expiryDate  DateTime?
+  updatedAt   DateTime @updatedAt
+
+  warehouse   Warehouse          @relation(fields: [warehouseId], references: [id])
+  location    WarehouseLocation? @relation(fields: [locationId], references: [id])
+  item        Item               @relation(fields: [itemId], references: [id])
+
+  @@unique([warehouseId, locationId, itemId, batchNumber, serialNumber])
+  @@index([tenantId])
+  @@index([itemId])
+  @@map("inventory_stock")
+}
